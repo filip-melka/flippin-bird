@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Flappy Bird</title>
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      body {
+        background: #000;
+        overflow: hidden;
+      }
+      canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+      }
+      #container {
+        position: fixed;
+        width: 400px;
+        height: 270px;
+        top: 40px;
+        right: 40px;
+        background: blue;
+        border-radius: 20px;
+        overflow: hidden;
+        display: none;
+      }
+      #video,
+      #canvas {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="c"></canvas>
+    <div id="container">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="canvas"></canvas>
+      <div id="status">Initializing...</div>
+    </div>
+    <script type="module">
+      import {
+        HandLandmarker,
+        FilesetResolver,
+      } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.mjs"
+
+      const canvas = document.getElementById("c")
+      const ctx = canvas.getContext("2d")
+      const GAME_H = 512
+      let GAME_W = 288
+
+      // Physics constants
+      const GRAVITY = 1100
+      const FLAP_VY = -380
+      const MAX_FALL_VY = 500
+      const PIPE_SPEED = 100
+      const BG_SPEED = 40
+      const BASE_SPEED = 100
+      const PIPE_GAP = 170
+      const PIPE_INTERVAL = 2.0
+      const BIRD_X = 72
+      const BASE_Y = 400
+      const BIRD_SIZE = 46
+
+      // Game state
+      const WAITING = "WAITING"
+      const PLAYING = "PLAYING"
+      const GAME_OVER = "GAME_OVER"
+
+      let state = WAITING
+      let birdY, birdVY
+      let bgX, baseX
+      let pipes, pipeTimer
+      let score
+      let bobTimer
+      let lastTime
+
+      // Assets
+      const assets = {}
+      const assetList = [
+        ["bg", "assets/background-day.png"],
+        ["base", "assets/base.png"],
+        ["bird", "assets/bird.png"],
+        ["pipe", "assets/pipe-green.png"],
+        ["gameover", "assets/gameover.png"],
+        ...Array.from({ length: 10 }, (_, i) => [`d${i}`, `assets/${i}.png`]),
+      ]
+
+      function removeBg(img) {
+        const oc = document.createElement("canvas")
+        oc.width = img.naturalWidth
+        oc.height = img.naturalHeight
+        const ox = oc.getContext("2d")
+        ox.drawImage(img, 0, 0)
+        const d = ox.getImageData(0, 0, oc.width, oc.height)
+        for (let i = 0; i < d.data.length; i += 4) {
+          if (d.data[i] > 230 && d.data[i + 1] > 230 && d.data[i + 2] > 230)
+            d.data[i + 3] = 0
+        }
+        ox.putImageData(d, 0, 0)
+        return oc
+      }
+
+      function loadAssets() {
+        return Promise.all(
+          assetList.map(
+            ([key, src]) =>
+              new Promise((resolve) => {
+                const img = new Image()
+                img.onload = () => {
+                  assets[key] = key === "bird" ? removeBg(img) : img
+                  resolve()
+                }
+                img.src = src
+              }),
+          ),
+        )
+      }
+
+      function resetGame() {
+        birdY = 200
+        birdVY = 0
+        bgX = 0
+        baseX = 0
+        pipes = []
+        pipeTimer = 0
+        score = 0
+        bobTimer = 0
+        state = WAITING
+      }
+
+      function startGame() {
+        state = PLAYING
+        birdVY = FLAP_VY
+      }
+
+      function spawnPipe() {
+        const gapCenter = 150 + (Math.random() - 0.5) * 160
+        const gapTop = Math.max(
+          50,
+          Math.min(gapCenter - PIPE_GAP / 2, BASE_Y - PIPE_GAP - 50),
+        )
+        const gapBottom = gapTop + PIPE_GAP
+        pipes.push({ x: GAME_W + 26, gapTop, gapBottom, scored: false })
+      }
+
+      function handleInput() {
+        if (state === WAITING) {
+          startGame()
+        } else if (state === PLAYING) {
+          birdVY = FLAP_VY
+        } else if (state === GAME_OVER) {
+          resetGame()
+        }
+      }
+
+      document.addEventListener("keydown", (e) => {
+        if (e.code === "Space") {
+          e.preventDefault()
+          handleInput()
+        }
+      })
+      document.addEventListener("mousedown", () => handleInput())
+      document.addEventListener(
+        "touchstart",
+        (e) => {
+          e.preventDefault()
+          handleInput()
+        },
+        { passive: false },
+      )
+
+      function circleAABB(cx, cy, r, ax, ay, aw, ah) {
+        const nearX = Math.max(ax, Math.min(cx, ax + aw))
+        const nearY = Math.max(ay, Math.min(cy, ay + ah))
+        const dx = cx - nearX
+        const dy = cy - nearY
+        return dx * dx + dy * dy < r * r
+      }
+
+      function checkCollision() {
+        const birdCX = BIRD_X + BIRD_SIZE / 2
+        const birdCY = birdY + BIRD_SIZE / 2
+        const R = 11
+
+        // Ground and ceiling
+        if (birdCY + R >= BASE_Y || birdCY - R <= 0) return true
+
+        // Pipes
+        for (const p of pipes) {
+          const px = p.x - 26
+          const pw = 52
+          // Top pipe AABB (from 0 to gapTop)
+          if (circleAABB(birdCX, birdCY, R, px + 4, 0, pw - 8, p.gapTop))
+            return true
+          // Bottom pipe AABB (from gapBottom to BASE_Y)
+          if (
+            circleAABB(
+              birdCX,
+              birdCY,
+              R,
+              px + 4,
+              p.gapBottom,
+              pw - 8,
+              BASE_Y - p.gapBottom,
+            )
+          )
+            return true
+        }
+        return false
+      }
+
+      function update(dt) {
+        if (state === WAITING) {
+          bobTimer += dt
+          bgX = (bgX - BG_SPEED * dt) % 288
+          baseX = (baseX - BASE_SPEED * dt) % 336
+          birdY = 220 + Math.sin(bobTimer * 3) * 8
+          return
+        }
+
+        if (state !== PLAYING) return
+
+        // Physics
+        birdVY = Math.min(birdVY + GRAVITY * dt, MAX_FALL_VY)
+        birdY += birdVY * dt
+
+        // Scroll
+        bgX = (bgX - BG_SPEED * dt) % 288
+        baseX = (baseX - BASE_SPEED * dt) % 336
+
+        // Pipes
+        pipeTimer -= dt
+        if (pipeTimer <= 0) {
+          spawnPipe()
+          pipeTimer = PIPE_INTERVAL
+        }
+        for (const p of pipes) {
+          p.x -= PIPE_SPEED * dt
+          if (!p.scored && p.x < BIRD_X) {
+            p.scored = true
+            score++
+          }
+        }
+        // Remove off-screen pipes
+        while (pipes.length && pipes[0].x < -30) pipes.shift()
+
+        // Collision
+        if (checkCollision()) {
+          state = GAME_OVER
+        }
+      }
+
+      function drawScore() {
+        const s = String(score)
+        let totalW = 0
+        for (const ch of s) totalW += assets[`d${ch}`].width
+        totalW += (s.length - 1) * 2
+
+        let x = (GAME_W - totalW) / 2
+        for (const ch of s) {
+          const img = assets[`d${ch}`]
+          ctx.drawImage(img, x, 20)
+          x += img.width + 2
+        }
+      }
+
+      function getBirdAngle() {
+        const t = (birdVY - FLAP_VY) / (MAX_FALL_VY - FLAP_VY)
+        const clampedT = Math.max(0, Math.min(1, t))
+        return ((-25 + clampedT * 115) * Math.PI) / 180
+      }
+
+      function draw() {
+        const scale = canvas.height / GAME_H
+        ctx.save()
+        ctx.scale(scale, scale)
+
+        // 1. Background
+        const bgW = 288
+        for (let x = (bgX % bgW) - bgW; x < GAME_W; x += bgW) {
+          ctx.drawImage(assets.bg, x, 0)
+        }
+
+        // 2. Pipes
+        for (const p of pipes) {
+          // Bottom pipe
+          ctx.drawImage(
+            assets.pipe,
+            0,
+            0,
+            52,
+            320,
+            p.x - 26,
+            p.gapBottom,
+            52,
+            BASE_Y - p.gapBottom,
+          )
+          // Top pipe (flipped)
+          ctx.save()
+          ctx.translate(p.x, p.gapTop)
+          ctx.scale(1, -1)
+          ctx.drawImage(assets.pipe, -26, 0, 52, 320)
+          ctx.restore()
+        }
+
+        // 3. Base
+        const baseW = 336
+        for (let x = (baseX % baseW) - baseW; x < GAME_W; x += baseW) {
+          ctx.drawImage(assets.base, x, BASE_Y)
+        }
+
+        // 4. Bird
+        const birdCX = BIRD_X + BIRD_SIZE / 2
+        const birdCY = birdY + BIRD_SIZE / 2
+        const angle = state === WAITING ? 0 : getBirdAngle()
+        ctx.save()
+        ctx.translate(birdCX, birdCY)
+        ctx.rotate(angle)
+        ctx.drawImage(
+          assets.bird,
+          0,
+          0,
+          assets.bird.width,
+          assets.bird.height,
+          -BIRD_SIZE / 2,
+          -BIRD_SIZE / 2,
+          BIRD_SIZE,
+          BIRD_SIZE,
+        )
+        ctx.restore()
+
+        // 5. Score
+        drawScore()
+
+        // 6. Game-over banner
+        if (state === GAME_OVER) {
+          const go = assets.gameover
+          ctx.drawImage(go, (GAME_W - go.width) / 2, 180)
+        }
+
+        ctx.restore()
+      }
+
+      function rescale() {
+        canvas.width = window.innerWidth
+        canvas.height = window.innerHeight
+        GAME_W = canvas.width / (canvas.height / GAME_H)
+      }
+
+      window.addEventListener("resize", rescale)
+
+      function loop(ts) {
+        const dt =
+          lastTime === undefined ? 0 : Math.min((ts - lastTime) / 1000, 0.05)
+        lastTime = ts
+        update(dt)
+        draw()
+        requestAnimationFrame(loop)
+      }
+
+      loadAssets().then(() => {
+        resetGame()
+        rescale()
+        requestAnimationFrame(loop)
+      })
+
+      // Gesture detection
+      const container = document.getElementById("container")
+      const video = document.getElementById("video")
+      const vidCanvas = document.getElementById("canvas")
+      const status = document.getElementById("status")
+      const vidCtx = vidCanvas.getContext("2d")
+
+      const PAD = 50
+      let handLandmarker
+      let lastVideoTime = -1
+      let isFlipped = false
+      const overlayBird = new Image()
+      overlayBird.src = "assets/overlay-bird.png"
+
+      async function init() {
+        status.textContent = "Loading model..."
+
+        const vision = await FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm",
+        )
+
+        handLandmarker = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath:
+              "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+            delegate: "GPU",
+          },
+          runningMode: "VIDEO",
+          numHands: 1,
+        })
+
+        status.textContent = "Requesting camera..."
+
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: true,
+          })
+          video.srcObject = stream
+        } catch (err) {
+          status.textContent = "Camera error: " + err.message
+          return
+        }
+
+        video.addEventListener("loadeddata", () => {
+          vidCanvas.width = video.videoWidth
+          vidCanvas.height = video.videoHeight
+          container.style.display = "block"
+          status.textContent = "Ready"
+          requestAnimationFrame(detectLoop)
+        })
+      }
+
+      function detectLoop(timestamp) {
+        requestAnimationFrame(detectLoop)
+
+        if (video.currentTime === lastVideoTime) return
+        lastVideoTime = video.currentTime
+
+        const W = vidCanvas.width
+        const H = vidCanvas.height
+
+        const result = handLandmarker.detectForVideo(video, timestamp)
+        vidCtx.clearRect(0, 0, W, H)
+
+        if (result.landmarks && result.landmarks.length > 0) {
+          const lm = result.landmarks[0]
+          if (isMiddleFinger(lm)) {
+            drawOverlay(lm)
+            status.textContent = "DETECTED"
+            if (!isFlipped) {
+              isFlipped = true
+              handleInput()
+            }
+          } else {
+            isFlipped = false
+            status.textContent = "Hand visible"
+          }
+        } else {
+          isFlipped = false
+          status.textContent = "Ready"
+        }
+      }
+
+      function isMiddleFinger(lm) {
+        // Middle tip must be clearly above its MCP and above its PIP
+        const middleExtended = lm[12].y < lm[9].y - 0.08 && lm[12].y < lm[10].y
+        // Tips must be clearly below their PIP joints (finger curled)
+        const indexCurled = lm[8].y > lm[6].y + 0.02
+        const ringCurled = lm[16].y > lm[14].y + 0.02
+        const pinkyCurled = lm[20].y > lm[18].y + 0.02
+        const thumbCurled = Math.abs(lm[4].x - lm[3].x) < 0.08
+        return (
+          middleExtended &&
+          indexCurled &&
+          ringCurled &&
+          pinkyCurled &&
+          thumbCurled
+        )
+      }
+
+      function drawOverlay(lm) {
+        const W = vidCanvas.width
+        const H = vidCanvas.height
+        let minX = Infinity,
+          minY = Infinity,
+          maxX = -Infinity,
+          maxY = -Infinity
+        for (const p of lm) {
+          if (p.x < minX) minX = p.x
+          if (p.y < minY) minY = p.y
+          if (p.x > maxX) maxX = p.x
+          if (p.y > maxY) maxY = p.y
+        }
+        vidCtx.drawImage(
+          overlayBird,
+          minX * W - PAD,
+          minY * H - PAD,
+          (maxX - minX) * W + 2 * PAD,
+          (maxY - minY) * H + 2 * PAD,
+        )
+      }
+
+      init()
+    </script>
+  </body>
+</html>
